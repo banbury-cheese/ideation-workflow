@@ -1,0 +1,123 @@
+@page "/outputs"
+@implements IDisposable
+@using visualizer.Data
+@inject WorkflowDocumentService WorkflowDocuments
+@inject WorkspaceDirectoryService WorkspaceDirectory
+
+<PageTitle>Output Visualizations</PageTitle>
+
+@if (!string.IsNullOrWhiteSpace(ErrorMessage))
+{
+    <div class="page-shell">
+        <section class="content-panel error-panel">
+            <h1>Workflow files could not be loaded</h1>
+            <p>@ErrorMessage</p>
+        </section>
+    </div>
+}
+else if (Items is null)
+{
+    <div class="page-shell">
+        <section class="content-panel loading-panel">
+            <h1>Loading workflow files...</h1>
+        </section>
+    </div>
+}
+else
+{
+    <div class="page-shell">
+        <section class="hero-panel">
+            <div>
+                <p class="eyebrow">Ideation Workflow</p>
+                <h1>Output file visualizations</h1>
+                <p class="hero-copy">
+                    Each card below is generated from the corresponding stage `CONTEXT.md` file.
+                    The artifact name, path, format, and summary are parsed from the imported markdown.
+                </p>
+            </div>
+            <div class="hero-metrics">
+                <div class="metric-card">
+                    <span class="metric-value">@Items.Count</span>
+                    <span class="metric-label">artifact types</span>
+                </div>
+                <div class="metric-card">
+                    <span class="metric-value">@Items.Count</span>
+                    <span class="metric-label">parsed stage files</span>
+                </div>
+                <div class="metric-card wide">
+                    <span class="metric-label">Workspace root</span>
+                    <code>@WorkspaceDirectory.CurrentWorkspaceRoot</code>
+                </div>
+            </div>
+        </section>
+
+        <section class="card-grid">
+            @foreach (var item in Items)
+            {
+                <article class="artifact-card">
+                    <div class="artifact-card-header">
+                        <span class="stage-chip">@item.StageTitle</span>
+                        <h2>@item.ArtifactTitle</h2>
+                    </div>
+                    <p>@item.StageSummary</p>
+                    <dl class="meta-list compact-meta-list">
+                        <div>
+                            <dt>Format</dt>
+                            <dd>@item.Format</dd>
+                        </div>
+                        <div>
+                            <dt>Output file</dt>
+                            <dd><code>@item.FilePattern</code></dd>
+                        </div>
+                        <div>
+                            <dt>Source</dt>
+                            <dd><code>@item.SourcePath</code></dd>
+                        </div>
+                    </dl>
+                    <div class="artifact-card-footer">
+                        <a class="detail-link" href="/outputs/@item.Slug">Open visualization</a>
+                    </div>
+                </article>
+            }
+        </section>
+    </div>
+}
+
+@code {
+    private IReadOnlyList<WorkflowVisualization>? Items;
+    private string? ErrorMessage;
+
+    protected override async Task OnInitializedAsync()
+    {
+        WorkspaceDirectory.Changed += HandleWorkspaceChanged;
+        await LoadAsync();
+    }
+
+    private void HandleWorkspaceChanged(object? sender, EventArgs e)
+    {
+        _ = InvokeAsync(async () =>
+        {
+            await LoadAsync();
+            StateHasChanged();
+        });
+    }
+
+    private async Task LoadAsync()
+    {
+        try
+        {
+            ErrorMessage = null;
+            Items = await WorkflowDocuments.GetAllAsync();
+        }
+        catch (Exception ex)
+        {
+            Items = null;
+            ErrorMessage = ex.Message;
+        }
+    }
+
+    public void Dispose()
+    {
+        WorkspaceDirectory.Changed -= HandleWorkspaceChanged;
+    }
+}
