@@ -1,0 +1,228 @@
+@page "/outputs/{Slug}"
+@implements IDisposable
+@using visualizer.Data
+@using visualizer.Components
+@inject WorkflowDocumentService WorkflowDocuments
+@inject WorkspaceDirectoryService WorkspaceDirectory
+
+<PageTitle>@(Current?.ArtifactTitle ?? "Output Visualization")</PageTitle>
+
+@if (!string.IsNullOrWhiteSpace(ErrorMessage))
+{
+    <div class="page-shell">
+        <section class="detail-hero missing-state">
+            <p class="eyebrow">Output visualization</p>
+            <h1>Workflow file could not be loaded</h1>
+            <p>@ErrorMessage</p>
+            <a class="detail-link" href="/outputs">Back to all output types</a>
+        </section>
+    </div>
+}
+else if (IsLoading)
+{
+    <div class="page-shell">
+        <section class="content-panel loading-panel">
+            <h1>Loading workflow file...</h1>
+        </section>
+    </div>
+}
+else if (Current is null)
+{
+    <div class="page-shell">
+        <section class="detail-hero missing-state">
+            <p class="eyebrow">Output visualization</p>
+            <h1>Unknown artifact type</h1>
+            <p>The requested output page does not match any parsed workflow output.</p>
+            <a class="detail-link" href="/outputs">Back to all output types</a>
+        </section>
+    </div>
+}
+else
+{
+    <div class="page-shell detail-page">
+        <section class="detail-hero">
+            <div>
+                <p class="eyebrow">@Current.StageTitle</p>
+                <h1>@Current.ArtifactTitle</h1>
+                <p class="hero-copy">@Current.StageSummary</p>
+            </div>
+            <div class="detail-hero-meta">
+                <div class="metric-card wide">
+                    <span class="metric-label">Source file</span>
+                    <code>@Current.SourcePath</code>
+                </div>
+                <div class="metric-card wide">
+                    <span class="metric-label">File pattern</span>
+                    <code>@Current.FilePattern</code>
+                </div>
+                <div class="metric-card wide">
+                    <span class="metric-label">Format</span>
+                    <span class="metric-value small">@Current.Format</span>
+                </div>
+                <div class="metric-card wide">
+                    <span class="metric-label">Workspace root</span>
+                    <code>@WorkspaceDirectory.CurrentWorkspaceRoot</code>
+                </div>
+            </div>
+        </section>
+
+        @if (Graph is not null)
+        {
+            <section class="content-panel workflow-panel">
+                <div class="workflow-panel-header">
+                    <div>
+                        <p class="eyebrow">Workflow graph</p>
+                        <h2>Process position</h2>
+                    </div>
+                    <div class="status-stack">
+                        <span class="status-caption">Current step: @CurrentGraphStepLabel</span>
+                    </div>
+                </div>
+
+                <WorkflowGraph Graph="Graph" SelectedSlug="@Current.Slug" />
+            </section>
+        }
+
+        <section class="detail-grid">
+            <article class="content-panel">
+                <h2>Inputs</h2>
+                @RenderTable(Current.Inputs)
+            </article>
+
+            <article class="content-panel">
+                <h2>Outputs</h2>
+                @RenderTable(Current.Outputs)
+            </article>
+
+            <article class="content-panel">
+                <h2>Process</h2>
+                <ol class="number-list">
+                    @foreach (var step in Current.ProcessSteps)
+                    {
+                        <li>@step</li>
+                    }
+                </ol>
+            </article>
+
+            <article class="content-panel">
+                <h2>Checkpoint</h2>
+                @RenderTable(Current.Checkpoint)
+            </article>
+        </section>
+
+        <section class="content-panel checkpoint-panel">
+            <h2>Audit</h2>
+            @RenderTable(Current.Audit)
+        </section>
+
+        <section class="content-panel">
+            <h2>Imported markdown</h2>
+            <pre class="markdown-preview">@Current.RawMarkdown</pre>
+        </section>
+    </div>
+}
+
+@code {
+    [Parameter]
+    public string? Slug { get; set; }
+
+    private WorkflowVisualization? Current;
+    private WorkflowGraphSnapshot? Graph;
+    private bool IsLoading;
+    private string? ErrorMessage;
+    private string CurrentGraphStepLabel => Graph?.CurrentStep is { } currentStep
+        ? $"{currentStep.StageNumber:00} · {currentStep.Visualization.StageTitle}"
+        : "No workflow stages detected";
+
+    protected override async Task OnParametersSetAsync()
+    {
+        WorkspaceDirectory.Changed -= HandleWorkspaceChanged;
+        WorkspaceDirectory.Changed += HandleWorkspaceChanged;
+        await LoadAsync();
+    }
+
+    private RenderFragment RenderTable(MarkdownTable table) => builder =>
+    {
+        if (!table.HasRows)
+        {
+            builder.OpenElement(0, "p");
+            builder.AddAttribute(1, "class", "empty-state");
+            builder.AddContent(2, "No table data was parsed from this section.");
+            builder.CloseElement();
+            return;
+        }
+
+        builder.OpenElement(3, "div");
+        builder.AddAttribute(4, "class", "table-wrap");
+        builder.OpenElement(5, "table");
+        builder.AddAttribute(6, "class", "markdown-table");
+
+        builder.OpenElement(7, "thead");
+        builder.OpenElement(8, "tr");
+        foreach (var header in table.Headers)
+        {
+            builder.OpenElement(9, "th");
+            builder.AddContent(10, header);
+            builder.CloseElement();
+        }
+
+        builder.CloseElement();
+        builder.CloseElement();
+
+        builder.OpenElement(11, "tbody");
+        foreach (var row in table.Rows)
+        {
+            builder.OpenElement(12, "tr");
+            foreach (var cell in row)
+            {
+                builder.OpenElement(13, "td");
+                builder.AddContent(14, cell);
+                builder.CloseElement();
+            }
+
+            builder.CloseElement();
+        }
+
+        builder.CloseElement();
+        builder.CloseElement();
+        builder.CloseElement();
+    };
+
+    private void HandleWorkspaceChanged(object? sender, EventArgs e)
+    {
+        _ = InvokeAsync(async () =>
+        {
+            await LoadAsync();
+            StateHasChanged();
+        });
+    }
+
+    private async Task LoadAsync()
+    {
+        IsLoading = true;
+        ErrorMessage = null;
+
+        try
+        {
+            Graph = await WorkflowDocuments.GetGraphAsync();
+            Current = Graph.Stages
+                .Select(stage => stage.Visualization)
+                .FirstOrDefault(item => string.Equals(item.Slug, Slug, StringComparison.OrdinalIgnoreCase));
+        }
+        catch (Exception ex)
+        {
+            ErrorMessage = ex.Message;
+            Graph = null;
+            Current = null;
+        }
+        finally
+        {
+            IsLoading = false;
+        }
+    }
+
+    public void Dispose()
+    {
+        WorkspaceDirectory.Changed -= HandleWorkspaceChanged;
+    }
+}

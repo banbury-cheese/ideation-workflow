@@ -1,0 +1,366 @@
+@namespace visualizer.Components
+@implements IAsyncDisposable
+@using visualizer.Data
+@inject IJSRuntime JS
+@inject NavigationManager Navigation
+@inject WorkspaceMarkdownService WorkspaceMarkdown
+@inject WorkspaceDirectoryService WorkspaceDirectory
+
+@if (Graph?.Stages.Count > 0)
+{
+    <div class="workflow-graph-shell">
+        @for (var index = 0; index < Graph.Stages.Count; index++)
+        {
+            var stage = Graph.Stages[index];
+
+            <a class="@GetNodeClass(stage)" href="/outputs/@stage.Visualization.Slug" @onclick:preventDefault="true" @onclick="() => NavigateToStageAsync(stage.Visualization.Slug)">
+                <div class="workflow-node-header">
+                    <div class="workflow-node-topline">
+                        <span class="workflow-node-order">@stage.StageNumber.ToString("00")</span>
+                        <span class="@GetStatusClass(stage)">@GetStatusLabel(stage)</span>
+                    </div>
+                    <span class="stage-chip">@stage.Visualization.StageTitle</span>
+                </div>
+
+                <div>
+                    <h3>@stage.Visualization.ArtifactTitle</h3>
+                    <p class="workflow-node-copy">@stage.Visualization.StageSummary</p>
+                </div>
+
+                <div class="workflow-node-meta">
+                    <code>@stage.Visualization.FilePattern</code>
+
+                    @if (stage.LatestOutputFile is { } latestOutputFile)
+                    {
+                        <p class="workflow-node-path">Latest output: <code>@latestOutputFile.RelativePath</code></p>
+                    }
+                    else
+                    {
+                        <p class="workflow-node-empty">Waiting for a markdown file in <code>@stage.OutputDirectory</code></p>
+                    }
+                </div>
+            </a>
+
+            @if (index < Graph.Stages.Count - 1)
+            {
+                <div class="workflow-edge" aria-hidden="true">➜</div>
+            }
+        }
+
+    </div>
+
+    <div class="workflow-review-panel">
+        <div class="workflow-review-header">
+            <div>
+                <p class="eyebrow">Output files</p>
+                <h4>@GetOutputPanelTitle()</h4>
+            </div>
+            @if (ReviewFilePath is { } reviewFilePath)
+            {
+                <code>@reviewFilePath</code>
+            }
+        </div>
+
+        @if (GetOutputStage() is not { } outputStage)
+        {
+            <p class="empty-state">Select a workflow stage to browse its generated markdown files.</p>
+        }
+        else if (outputStage.OutputFiles.Count == 0)
+        {
+            <p class="empty-state">Waiting for a markdown file in <code>@outputStage.OutputDirectory</code>.</p>
+        }
+        else
+        {
+            <div class="workflow-review-toolbar">
+                <button type="button" class="action-button" @onclick="SaveReviewDocumentAsync" disabled="@(!HasReviewDocumentChanges || IsSavingReviewDocument)">
+                    @(IsSavingReviewDocument ? "Saving..." : "Save markdown")
+                </button>
+
+                @foreach (var outputFile in outputStage.OutputFiles)
+                {
+                    var isSelected = string.Equals(outputFile.RelativePath, ReviewFilePath, StringComparison.OrdinalIgnoreCase);
+
+                    <button type="button" class="action-button @(isSelected ? string.Empty : "secondary")" @onclick="() => SelectOutputFileAsync(outputFile.RelativePath)">
+                        @outputFile.Name
+                    </button>
+                }
+
+                <button type="button" class="action-button secondary" @onclick="ReloadReviewDocumentAsync" disabled="@(IsLoadingReviewDocument || IsSavingReviewDocument)">
+                    Reload from disk
+                </button>
+            </div>
+
+            @if (IsLoadingReviewDocument)
+            {
+                <p class="empty-state">Loading markdown preview...</p>
+            }
+            else if (ReviewDocumentContent is null)
+            {
+                <p class="empty-state">The selected markdown file is no longer available.</p>
+            }
+            else
+            {
+                <textarea class="workflow-editor" @bind="ReviewDocumentContent" @bind:event="oninput"></textarea>
+            }
+        }
+
+        @if (!string.IsNullOrWhiteSpace(ReviewDocumentMessage))
+        {
+            <p class="status-caption">@ReviewDocumentMessage</p>
+        }
+    </div>
+}
+
+@code {
+    private const string OutputTypeScrollStorageKey = "output-type-scroll";
+
+    private bool IsLoadingReviewDocument;
+    private bool IsSavingReviewDocument;
+    private string? LoadedReviewFilePath;
+    private DateTimeOffset? LoadedReviewFileLastModifiedUtc;
+    private string? LastRenderedSelectedSlug;
+    private bool PendingScrollRestore;
+    private string? SelectedOutputFilePath;
+    private string? ReviewDocumentContent;
+    private string? SavedReviewDocumentContent;
+    private string? ReviewDocumentMessage;
+    private IJSObjectReference? module;
+
+    [Parameter, EditorRequired]
+    public WorkflowGraphSnapshot Graph { get; set; } = default!;
+
+    [Parameter]
+    public string? SelectedSlug { get; set; }
+
+    private string? ReviewFilePath => SelectedOutputFilePath;
+    private DateTimeOffset? ReviewFileLastModifiedUtc => GetOutputStage()?.OutputFiles.FirstOrDefault(file => string.Equals(file.RelativePath, SelectedOutputFilePath, StringComparison.OrdinalIgnoreCase))?.LastModifiedUtc;
+    private bool HasReviewDocumentChanges => !string.Equals(ReviewDocumentContent ?? string.Empty, SavedReviewDocumentContent ?? string.Empty, StringComparison.Ordinal);
+
+    protected override async Task OnParametersSetAsync()
+    {
+        if (!string.Equals(LastRenderedSelectedSlug, SelectedSlug, StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(LastRenderedSelectedSlug)
+            && !string.IsNullOrWhiteSpace(SelectedSlug))
+        {
+            PendingScrollRestore = true;
+        }
+
+        EnsureSelectedOutputFile();
+        await LoadReviewDocumentAsync();
+        LastRenderedSelectedSlug = SelectedSlug;
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!PendingScrollRestore || string.IsNullOrWhiteSpace(SelectedSlug))
+        {
+            return;
+        }
+
+        PendingScrollRestore = false;
+        await RestoreScrollPositionAsync();
+    }
+
+    private string GetNodeClass(WorkflowStageStatus stage)
+    {
+        var classes = new List<string> { "workflow-node" };
+
+        classes.Add(stage.IsCurrentStep ? "is-current" : stage.HasOutput ? "is-complete" : "is-pending");
+
+        if (!string.IsNullOrWhiteSpace(SelectedSlug) && string.Equals(stage.Visualization.Slug, SelectedSlug, StringComparison.OrdinalIgnoreCase))
+        {
+            classes.Add("is-selected");
+        }
+
+        return string.Join(' ', classes);
+    }
+
+    private async Task NavigateToStageAsync(string slug)
+    {
+        if (string.IsNullOrWhiteSpace(slug))
+        {
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(SelectedSlug))
+        {
+            await SaveScrollPositionAsync();
+        }
+
+        Navigation.NavigateTo($"/outputs/{slug}");
+    }
+
+    private async Task SelectOutputFileAsync(string relativePath)
+    {
+        if (string.IsNullOrWhiteSpace(relativePath))
+        {
+            return;
+        }
+
+        if (!string.Equals(SelectedOutputFilePath, relativePath, StringComparison.OrdinalIgnoreCase))
+        {
+            SelectedOutputFilePath = relativePath;
+        }
+
+        await LoadReviewDocumentAsync(forceReload: true);
+    }
+
+    private async Task SaveReviewDocumentAsync()
+    {
+        if (string.IsNullOrWhiteSpace(ReviewFilePath))
+        {
+            return;
+        }
+
+        IsSavingReviewDocument = true;
+
+        try
+        {
+            await WorkspaceMarkdown.SaveAsync(ReviewFilePath, ReviewDocumentContent ?? string.Empty);
+            SavedReviewDocumentContent = ReviewDocumentContent ?? string.Empty;
+            ReviewDocumentMessage = $"Saved '{ReviewFilePath}' at {DateTimeOffset.Now:g}.";
+            WorkspaceDirectory.Refresh();
+        }
+        catch (Exception ex)
+        {
+            ReviewDocumentMessage = ex.Message;
+        }
+        finally
+        {
+            IsSavingReviewDocument = false;
+        }
+    }
+
+    private Task ReloadReviewDocumentAsync() => LoadReviewDocumentAsync(forceReload: true);
+
+    private void EnsureSelectedOutputFile()
+    {
+        var outputFiles = GetOutputStage()?.OutputFiles;
+        if (outputFiles is null || outputFiles.Count == 0)
+        {
+            SelectedOutputFilePath = null;
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(SelectedOutputFilePath)
+            || !outputFiles.Any(file => string.Equals(file.RelativePath, SelectedOutputFilePath, StringComparison.OrdinalIgnoreCase)))
+        {
+            SelectedOutputFilePath = outputFiles[0].RelativePath;
+        }
+    }
+
+    private async Task LoadReviewDocumentAsync(bool forceReload = false)
+    {
+        var reviewFilePath = ReviewFilePath;
+        var reviewFileLastModifiedUtc = ReviewFileLastModifiedUtc;
+
+        if (!forceReload
+            && string.Equals(LoadedReviewFilePath, reviewFilePath, StringComparison.OrdinalIgnoreCase)
+            && LoadedReviewFileLastModifiedUtc == reviewFileLastModifiedUtc)
+        {
+            return;
+        }
+
+        LoadedReviewFilePath = reviewFilePath;
+        LoadedReviewFileLastModifiedUtc = reviewFileLastModifiedUtc;
+        ReviewDocumentMessage = null;
+
+        if (string.IsNullOrWhiteSpace(reviewFilePath))
+        {
+            ReviewDocumentContent = null;
+            SavedReviewDocumentContent = null;
+            LoadedReviewFileLastModifiedUtc = null;
+            return;
+        }
+
+        IsLoadingReviewDocument = true;
+
+        try
+        {
+            var document = await WorkspaceMarkdown.TryReadAsync(reviewFilePath);
+            if (document is null)
+            {
+                ReviewDocumentContent = null;
+                SavedReviewDocumentContent = null;
+                ReviewDocumentMessage = $"'{reviewFilePath}' is no longer available under the current workspace root.";
+                return;
+            }
+
+            ReviewDocumentContent = document.Content;
+            SavedReviewDocumentContent = document.Content;
+            LoadedReviewFileLastModifiedUtc = document.LastModifiedUtc;
+            ReviewDocumentMessage = $"Loaded '{document.RelativePath}' updated {document.LastModifiedUtc.ToLocalTime():g}.";
+        }
+        catch (Exception ex)
+        {
+            ReviewDocumentContent = null;
+            SavedReviewDocumentContent = null;
+            ReviewDocumentMessage = ex.Message;
+        }
+        finally
+        {
+            IsLoadingReviewDocument = false;
+        }
+    }
+
+    private WorkflowStageStatus? GetOutputStage()
+    {
+        if (Graph.Stages.Count == 0)
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(SelectedSlug))
+        {
+            return Graph.Stages.FirstOrDefault(stage => string.Equals(stage.Visualization.Slug, SelectedSlug, StringComparison.OrdinalIgnoreCase));
+        }
+
+        return Graph.LatestCompletedStep ?? Graph.CurrentStep ?? Graph.Stages.FirstOrDefault();
+    }
+
+    private string GetOutputPanelTitle() => GetOutputStage() switch
+    {
+        { Visualization.StageTitle: var stageTitle } => $"Browse markdown for {stageTitle}",
+        _ => "Browse generated markdown files"
+    };
+
+    private static string GetStatusLabel(WorkflowStageStatus stage) =>
+        stage.IsCurrentStep
+            ? "Current step"
+            : stage.HasOutput
+                ? "Completed"
+                : "Pending";
+
+    private static string GetStatusClass(WorkflowStageStatus stage) =>
+        stage.IsCurrentStep
+            ? "status-pill is-current-step"
+            : stage.HasOutput
+                ? "status-pill is-complete-step"
+                : "status-pill is-pending-step";
+
+    private async Task SaveScrollPositionAsync()
+    {
+        var scrollModule = await GetModuleAsync();
+        await scrollModule.InvokeVoidAsync("saveWindowScrollPosition", OutputTypeScrollStorageKey);
+    }
+
+    private async Task RestoreScrollPositionAsync()
+    {
+        var scrollModule = await GetModuleAsync();
+        await scrollModule.InvokeVoidAsync("restoreWindowScrollPosition", OutputTypeScrollStorageKey);
+    }
+
+    private async Task<IJSObjectReference> GetModuleAsync()
+    {
+        module ??= await JS.InvokeAsync<IJSObjectReference>("import", "./js/workflowGraph.js");
+        return module;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (module is not null)
+        {
+            await module.DisposeAsync();
+        }
+    }
+}

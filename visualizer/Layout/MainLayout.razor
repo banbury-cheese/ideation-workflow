@@ -1,0 +1,15 @@
+﻿@inherits LayoutComponentBase
+
+<div class="app-layout">
+    <header class="topbar">
+        <a class="brand-link" href="/">Ideation Workflow Visualizer</a>
+        <nav class="topnav">
+            <NavLink href="/" Match="NavLinkMatch.All">Home</NavLink>
+            <NavLink href="/outputs">Outputs</NavLink>
+        </nav>
+    </header>
+
+    <main class="main-content">
+        @Body
+    </main>
+</div>

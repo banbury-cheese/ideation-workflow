@@ -1,0 +1,20 @@
+﻿<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\**\*" LinkBase="workspace\" />
+    <None Remove="..\.git\**\*" />
+    <None Remove="..\.vs\**\*" />
+    <None Remove="..\**\*.slnx" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="wwwroot\js\workflowGraph.js" />
+  </ItemGroup>
+
+</Project>

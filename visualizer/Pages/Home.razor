@@ -1,0 +1,206 @@
+﻿@page "/"
+@implements IDisposable
+@using visualizer.Data
+@using visualizer.Components
+@inject WorkflowDocumentService WorkflowDocuments
+@inject WorkspaceDirectoryService WorkspaceDirectory
+
+<PageTitle>Ideation Workflow Visualizer</PageTitle>
+
+@if (!string.IsNullOrWhiteSpace(ErrorMessage))
+{
+    <div class="page-shell">
+        <section class="content-panel error-panel">
+            <h1>Workflow files could not be loaded</h1>
+            <p>@ErrorMessage</p>
+        </section>
+    </div>
+}
+else if (Items is null)
+{
+    <div class="page-shell">
+        <section class="content-panel loading-panel">
+            <h1>Loading workflow files...</h1>
+        </section>
+    </div>
+}
+else
+{
+    <div class="page-shell">
+        <section class="hero-panel">
+            <div>
+                <p class="eyebrow">Imported from workspace markdown</p>
+                <h1>Visualize every workflow output artifact</h1>
+                <p class="hero-copy">
+                    This Blazor view parses the stage `CONTEXT.md` files directly from the workspace.
+                    The output pages now reflect the live workflow docs instead of copied summaries.
+                </p>
+                <div class="hero-actions">
+                    <a class="detail-link" href="/outputs">Browse all outputs</a>
+                </div>
+            </div>
+            <div class="hero-metrics">
+                <div class="metric-card">
+                    <span class="metric-value">@Items.Count</span>
+                    <span class="metric-label">output types</span>
+                </div>
+                <div class="metric-card">
+                    <span class="metric-value">01→05</span>
+                    <span class="metric-label">workflow path</span>
+                </div>
+            </div>
+        </section>
+
+        <section class="content-panel workspace-panel">
+            <div class="workspace-panel-header">
+                <div>
+                    <p class="eyebrow">Local workspace bridge</p>
+                    <h2>Server-hosted file access</h2>
+                    <p class="hero-copy">
+                        The local Kestrel host reads markdown files directly from this machine and pushes refreshes when watched files change.
+                    </p>
+                </div>
+                <div class="status-stack">
+                    <span class="status-pill @(WorkspaceDirectory.IsWatching ? "is-active" : "is-warning")">
+                        @(WorkspaceDirectory.IsWatching ? "Watching markdown files" : "Watcher unavailable")
+                    </span>
+                    @if (WorkspaceDirectory.LastObservedChangeUtc is { } lastObservedChangeUtc)
+                    {
+                        <span class="status-caption">Last change detected @lastObservedChangeUtc.ToLocalTime().ToString("g")</span>
+                    }
+                </div>
+            </div>
+
+            <div class="workspace-form">
+                <label class="field-label" for="workspaceRoot">Workspace root on the server</label>
+                <div class="input-row">
+                    <input id="workspaceRoot" class="text-input" @bind="WorkspaceRootInput" @bind:event="oninput" />
+                    <button type="button" class="action-button" @onclick="SaveWorkspaceRootAsync">Connect folder</button>
+                    <button type="button" class="action-button secondary" @onclick="ResetWorkspaceRootAsync">Use default</button>
+                    <button type="button" class="action-button secondary" @onclick="RefreshWorkspaceAsync">Reload</button>
+                </div>
+                <p class="helper-text">Current root: <code>@WorkspaceDirectory.CurrentWorkspaceRoot</code></p>
+                @if (!string.IsNullOrWhiteSpace(WorkspaceMessage))
+                {
+                    <p class="workspace-message">@WorkspaceMessage</p>
+                }
+            </div>
+        </section>
+
+        @if (Graph is not null)
+        {
+            <section class="content-panel workflow-panel">
+                <div class="workflow-panel-header">
+                    <div>
+                        <p class="eyebrow">Graph view</p>
+                        <h2>End-to-end workflow progress</h2>
+                        <p class="hero-copy">
+                            Each node represents a stage output. The current step is inferred from which output folders already contain markdown files.
+                        </p>
+                    </div>
+                    <div class="status-stack">
+                        @if (Graph.LatestCompletedStep?.LatestOutputFile is { } latestOutput)
+                        {
+                            <span class="status-caption">Latest output: @latestOutput.RelativePath</span>
+                        }
+                        else
+                        {
+                            <span class="status-caption">No output files detected yet.</span>
+                        }
+                    </div>
+                </div>
+
+                <WorkflowGraph Graph="Graph" />
+            </section>
+        }
+
+        <section class="content-panel">
+            <h2>Stage-to-artifact map</h2>
+            <div class="timeline-grid">
+                @foreach (var item in Items)
+                {
+                    <a class="timeline-card" href="/outputs/@item.Slug">
+                        <span class="stage-chip">@item.StageTitle</span>
+                        <strong>@item.ArtifactTitle</strong>
+                        <span>@item.Format</span>
+                        <code>@item.FilePattern</code>
+                    </a>
+                }
+            </div>
+        </section>
+    </div>
+}
+
+@code {
+    private IReadOnlyList<WorkflowVisualization>? Items;
+    private WorkflowGraphSnapshot? Graph;
+    private string? ErrorMessage;
+    private string? WorkspaceMessage;
+    private string WorkspaceRootInput = string.Empty;
+    private string CurrentStepLabel => Graph?.CurrentStep is { } currentStep
+        ? $"{currentStep.StageNumber:00} · {currentStep.Visualization.StageTitle}"
+        : "No workflow stages detected";
+
+    protected override async Task OnInitializedAsync()
+    {
+        WorkspaceRootInput = WorkspaceDirectory.CurrentWorkspaceRoot;
+        WorkspaceMessage = WorkspaceDirectory.LastStatusMessage;
+        WorkspaceDirectory.Changed += HandleWorkspaceChanged;
+        await LoadAsync();
+    }
+
+    private Task SaveWorkspaceRootAsync()
+    {
+        if (!WorkspaceDirectory.TrySetWorkspaceRoot(WorkspaceRootInput, out var errorMessage))
+        {
+            WorkspaceMessage = errorMessage;
+            StateHasChanged();
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private Task ResetWorkspaceRootAsync()
+    {
+        WorkspaceDirectory.ResetToDefaultWorkspaceRoot();
+        return Task.CompletedTask;
+    }
+
+    private Task RefreshWorkspaceAsync()
+    {
+        WorkspaceDirectory.Refresh();
+        return Task.CompletedTask;
+    }
+
+    private void HandleWorkspaceChanged(object? sender, EventArgs e)
+    {
+        _ = InvokeAsync(async () =>
+        {
+            WorkspaceRootInput = WorkspaceDirectory.CurrentWorkspaceRoot;
+            WorkspaceMessage = WorkspaceDirectory.LastStatusMessage;
+            await LoadAsync();
+            StateHasChanged();
+        });
+    }
+
+    private async Task LoadAsync()
+    {
+        try
+        {
+            ErrorMessage = null;
+            Graph = await WorkflowDocuments.GetGraphAsync();
+            Items = Graph.Stages.Select(stage => stage.Visualization).ToArray();
+        }
+        catch (Exception ex)
+        {
+            Graph = null;
+            Items = null;
+            ErrorMessage = ex.Message;
+        }
+    }
+
+    public void Dispose()
+    {
+        WorkspaceDirectory.Changed -= HandleWorkspaceChanged;
+    }
+}
